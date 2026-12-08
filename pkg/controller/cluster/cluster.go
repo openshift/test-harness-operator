@@ -33,6 +33,7 @@ type ClusterReconciler struct {
 // +kubebuilder:rbac:groups=harness.testharness.io,resources=clusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;create;delete
 
 // Reconcile creates a cluster with openshift-install and destroys it when the Cluster is deleted.
@@ -100,6 +101,10 @@ func (r *ClusterReconciler) reconcileCreate(ctx context.Context, cluster *cluste
 				return ctrl.Result{}, err
 			}
 		}
+		if err := r.ensureInstallVolume(ctx, cluster); err != nil {
+			logrus.WithError(err).WithField("cluster", cluster.Name).Error("failed to create install volume")
+			return ctrl.Result{}, err
+		}
 		job = createJob(cluster)
 		if err := r.Create(ctx, job); err != nil {
 			logrus.WithError(err).WithField("job", job.Name).Error("failed to create install job")
@@ -134,6 +139,20 @@ func (r *ClusterReconciler) reconcileDelete(ctx context.Context, cluster *cluste
 		}
 	}
 
+	job, err := r.getJob(ctx, cluster.Namespace, destroyJobName(cluster.Name))
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// The finished create pod still mounts the install volume. ReadWriteOnce cannot
+	// attach to the destroy pod until that pod is gone.
+	if job == nil && create != nil {
+		if err := r.Delete(ctx, create); err != nil && !apierrors.IsNotFound(err) {
+			logrus.WithError(err).WithField("job", create.Name).Error("failed to delete install job")
+			return ctrl.Result{}, err
+		}
+		return r.updateStatus(ctx, cluster, clusterv1alpha1.ClusterPhaseDeleting, "releasing install volume")
+	}
+
 	if create == nil {
 		switch cluster.Status.Phase {
 		case clusterv1alpha1.ClusterPhaseProvisioning,
@@ -146,10 +165,6 @@ func (r *ClusterReconciler) reconcileDelete(ctx context.Context, cluster *cluste
 		}
 	}
 
-	job, err := r.getJob(ctx, cluster.Namespace, destroyJobName(cluster.Name))
-	if err != nil {
-		return ctrl.Result{}, err
-	}
 	if job == nil {
 		if err := r.credentials(ctx, cluster); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -205,6 +220,9 @@ func (r *ClusterReconciler) finishDelete(ctx context.Context, cluster *clusterv1
 	if err := r.deleteIfPresent(ctx, &corev1.ConfigMap{ObjectMeta: objectMeta(installConfigName(cluster.Name), cluster.Namespace)}); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.deleteIfPresent(ctx, &corev1.PersistentVolumeClaim{ObjectMeta: objectMeta(installVolumeName(cluster.Name), cluster.Namespace)}); err != nil {
+		return ctrl.Result{}, err
+	}
 	if controllerutil.RemoveFinalizer(cluster, finalizer) {
 		if err := r.Update(ctx, cluster); err != nil {
 			logrus.WithError(err).WithField("cluster", cluster.Name).Error("failed to remove finalizer")
@@ -212,6 +230,19 @@ func (r *ClusterReconciler) finishDelete(ctx context.Context, cluster *clusterv1
 		}
 	}
 	return ctrl.Result{}, nil
+}
+
+func (r *ClusterReconciler) ensureInstallVolume(ctx context.Context, cluster *clusterv1alpha1.Cluster) error {
+	volume := installVolume(cluster)
+	existing := &corev1.PersistentVolumeClaim{}
+	err := r.Get(ctx, client.ObjectKeyFromObject(volume), existing)
+	if apierrors.IsNotFound(err) {
+		if err := r.Create(ctx, volume); err != nil && !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		return nil
+	}
+	return err
 }
 
 func (r *ClusterReconciler) credentials(ctx context.Context, cluster *clusterv1alpha1.Cluster) error {
